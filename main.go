@@ -14,7 +14,7 @@ import (
 	"strings"
 )
 
-//go:embed questions.json static
+//go:embed static
 var embeddedFS embed.FS
 
 type Question struct {
@@ -81,14 +81,19 @@ var sectionOrder = []struct {
 }
 
 func loadApp() (*App, error) {
-	raw, err := embeddedFS.ReadFile("questions.json")
+	raw, err := embeddedFS.ReadFile("static/questions.js")
 	if err != nil {
-		return nil, fmt.Errorf("read questions.json: %w", err)
+		return nil, fmt.Errorf("read static/questions.js: %w", err)
 	}
 
+	jsonText := strings.TrimSpace(string(raw))
+	jsonText = strings.TrimPrefix(jsonText, "window.PHYSICS_QUESTIONS =")
+	jsonText = strings.TrimSuffix(jsonText, ";")
+	jsonText = strings.TrimSpace(jsonText)
+
 	var questions []Question
-	if err := json.Unmarshal(raw, &questions); err != nil {
-		return nil, fmt.Errorf("decode questions.json: %w", err)
+	if err := json.Unmarshal([]byte(jsonText), &questions); err != nil {
+		return nil, fmt.Errorf("decode questions: %w", err)
 	}
 
 	byID := make(map[int]Question, len(questions))

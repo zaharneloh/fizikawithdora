@@ -2,6 +2,15 @@
   const MISTAKES_KEY = "physics_quiz_mistakes_v2";
   const THEME_KEY = "physics_quiz_theme_v1";
 
+  const SECTION_LIST = [
+    { key: "magnetism", title: "1. Магнитное поле в вакууме и веществе (1–11)" },
+    { key: "em", title: "2. Индукция, колебания и уравнения Максвелла (12–22)" },
+    { key: "optics", title: "3. Волновая оптика (23–35)" },
+    { key: "quantum_opt", title: "4. Квантовая оптика и волны де Бройля (36–42)" },
+    { key: "qm", title: "5. Квантовая механика и атом (43–61)" },
+    { key: "solid_nuc", title: "6. Твёрдое тело и ядерная физика (62–68)" },
+  ];
+
   const screenStart = document.getElementById("screen-start");
   const screenQuiz = document.getElementById("screen-quiz");
   const screenResult = document.getElementById("screen-result");
@@ -46,9 +55,10 @@
   const btnRetryMistakes = document.getElementById("btn-retry-mistakes");
   const btnBackHome = document.getElementById("btn-back-home");
 
+  let useGoApi = false;
   let activeTab = "section";
   let selectedCount = 10;
-  let lastQuery = "";
+  let lastQuery = { section: "all", ticket: 0, count: 10, ids: null };
 
   let deck = [];
   let currentIndex = 0;
@@ -65,7 +75,11 @@
   function applyTheme(theme) {
     document.documentElement.setAttribute("data-theme", theme);
     themeToggle.textContent = theme === "dark" ? "☀️" : "🌙";
-    localStorage.setItem(THEME_KEY, theme);
+    try {
+      localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      // ignore
+    }
   }
 
   themeToggle.addEventListener("click", () => {
@@ -117,10 +131,49 @@
     screenResult.hidden = screen !== screenResult;
   }
 
-  async function loadMeta() {
-    const res = await fetch("/api/meta");
-    const data = await res.json();
-    totalBadge.textContent = `В базе ${data.total} вопросов · 68 билетов`;
+  function shuffle(arr) {
+    const copy = arr.slice();
+    for (let i = copy.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [copy[i], copy[j]] = [copy[j], copy[i]];
+    }
+    return copy;
+  }
+
+  function buildLocalMeta() {
+    const all = Array.isArray(window.PHYSICS_QUESTIONS) ? window.PHYSICS_QUESTIONS : [];
+    const secCounts = {};
+    const ticketMap = new Map();
+
+    all.forEach((q) => {
+      secCounts[q.section] = (secCounts[q.section] || 0) + 1;
+      if (ticketMap.has(q.ticketNum)) {
+        ticketMap.get(q.ticketNum).count++;
+      } else {
+        ticketMap.set(q.ticketNum, {
+          num: q.ticketNum,
+          title: q.ticket,
+          section: q.section,
+          count: 1,
+        });
+      }
+    });
+
+    const sections = [
+      { key: "all", title: "Все разделы (билеты 1–68)", count: all.length },
+      ...SECTION_LIST.map((s) => ({
+        key: s.key,
+        title: s.title,
+        count: secCounts[s.key] || 0,
+      })),
+    ];
+
+    const tickets = Array.from(ticketMap.values()).sort((a, b) => a.num - b.num);
+    return { total: all.length, sections, tickets };
+  }
+
+  function renderMeta(data) {
+    totalBadge.textContent = `В базе ${data.total} вопросов · ${data.tickets.length} билетов`;
 
     sectionSelect.innerHTML = "";
     data.sections.forEach((s) => {
@@ -139,14 +192,94 @@
     });
   }
 
-  async function fetchAndStart(queryString) {
-    const res = await fetch(`/api/quiz?${queryString}`);
-    const data = await res.json();
-    if (!data.questions || !data.questions.length) {
+  async function loadMeta() {
+    if (location.protocol !== "file:") {
+      try {
+        const res = await fetch("/api/meta");
+        if (res.ok) {
+          const data = await res.json();
+          if (data && Array.isArray(data.sections)) {
+            useGoApi = true;
+            renderMeta(data);
+            return;
+          }
+        }
+      } catch {
+        // Fallback на локальные данные ниже
+      }
+    }
+
+    useGoApi = false;
+    const localData = buildLocalMeta();
+    if (!localData.total) {
+      totalBadge.textContent = "Не удалось загрузить базу вопросов";
       return;
     }
-    lastQuery = queryString;
-    deck = data.questions;
+    renderMeta(localData);
+  }
+
+  function getLocalQuiz(params) {
+    const all = Array.isArray(window.PHYSICS_QUESTIONS) ? window.PHYSICS_QUESTIONS : [];
+    let pool = [];
+    if (params.ids && params.ids.length) {
+      const set = new Set(params.ids);
+      pool = all.filter((q) => set.has(q.id));
+    } else if (params.ticket && params.ticket > 0) {
+      pool = all.filter((q) => q.ticketNum === params.ticket);
+    } else {
+      pool = all.filter(
+        (q) => !params.section || params.section === "all" || q.section === params.section
+      );
+    }
+
+    let mixed = shuffle(pool);
+    if (params.count > 0 && params.count < mixed.length) {
+      mixed = mixed.slice(0, params.count);
+    }
+
+    return mixed.map((q) => ({
+      id: q.id,
+      section: q.section,
+      ticketNum: q.ticketNum,
+      ticket: q.ticket,
+      question: q.question,
+      options: shuffle(q.options),
+    }));
+  }
+
+  async function fetchAndStart(params) {
+    let questions = [];
+    if (useGoApi) {
+      const qs = new URLSearchParams();
+      if (params.ids && params.ids.length) {
+        qs.set("ids", params.ids.join(","));
+      } else if (params.ticket && params.ticket > 0) {
+        qs.set("ticket", String(params.ticket));
+      } else {
+        qs.set("section", params.section || "all");
+      }
+      qs.set("count", String(params.count || 0));
+
+      try {
+        const res = await fetch(`/api/quiz?${qs.toString()}`);
+        if (res.ok) {
+          const data = await res.json();
+          questions = data.questions || [];
+        }
+      } catch {
+        useGoApi = false;
+      }
+    }
+
+    if (!questions.length) {
+      questions = getLocalQuiz(params);
+    }
+    if (!questions.length) {
+      return;
+    }
+
+    lastQuery = params;
+    deck = questions;
     currentIndex = 0;
     score = 0;
     streak = 0;
@@ -194,6 +327,18 @@
     });
   }
 
+  function checkLocalAnswer(id, chosenText) {
+    const all = Array.isArray(window.PHYSICS_QUESTIONS) ? window.PHYSICS_QUESTIONS : [];
+    const item = all.find((q) => q.id === id);
+    if (!item) return null;
+    const correctAnswer = item.options[item.correct];
+    return {
+      correct: chosenText === correctAnswer,
+      correctAnswer,
+      explanation: item.explanation,
+    };
+  }
+
   async function selectOption(chosenIdx, chosenText) {
     if (answered) return;
     answered = true;
@@ -204,12 +349,26 @@
       b.disabled = true;
     });
 
-    const res = await fetch("/api/check", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: q.id, answer: chosenText }),
-    });
-    const result = await res.json();
+    let result = null;
+    if (useGoApi) {
+      try {
+        const res = await fetch("/api/check", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: q.id, answer: chosenText }),
+        });
+        if (res.ok) {
+          result = await res.json();
+        }
+      } catch {
+        useGoApi = false;
+      }
+    }
+
+    if (!result) {
+      result = checkLocalAnswer(q.id, chosenText);
+    }
+    if (!result) return;
 
     if (result.correct) {
       score++;
@@ -316,18 +475,16 @@
 
   btnStart.addEventListener("click", () => {
     if (activeTab === "ticket") {
-      const t = encodeURIComponent(ticketSelect.value);
-      fetchAndStart(`ticket=${t}&count=0`);
+      fetchAndStart({ ticket: Number(ticketSelect.value), count: 0 });
     } else {
-      const sec = encodeURIComponent(sectionSelect.value);
-      fetchAndStart(`section=${sec}&count=${selectedCount}`);
+      fetchAndStart({ section: sectionSelect.value, count: selectedCount });
     }
   });
 
   btnMistakes.addEventListener("click", () => {
     const ids = loadStoredMistakes();
     if (!ids.length) return;
-    fetchAndStart(`ids=${encodeURIComponent(ids.join(","))}&count=0`);
+    fetchAndStart({ ids, count: 0 });
   });
 
   btnNext.addEventListener("click", goNext);
@@ -336,13 +493,13 @@
   homeLink.addEventListener("click", goHome);
 
   btnRetry.addEventListener("click", () => {
-    if (lastQuery) fetchAndStart(lastQuery);
+    fetchAndStart(lastQuery);
   });
 
   btnRetryMistakes.addEventListener("click", () => {
     const ids = sessionMistakes.map((m) => m.id);
     if (!ids.length) return;
-    fetchAndStart(`ids=${encodeURIComponent(ids.join(","))}&count=0`);
+    fetchAndStart({ ids, count: 0 });
   });
 
   document.addEventListener("keydown", (e) => {
