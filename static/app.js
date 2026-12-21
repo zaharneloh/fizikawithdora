@@ -193,7 +193,9 @@
   }
 
   async function loadMeta() {
-    if (location.protocol !== "file:") {
+    const isStaticHost =
+      location.protocol === "file:" || location.hostname.endsWith("github.io");
+    if (!isStaticHost) {
       try {
         const res = await fetch("/api/meta");
         if (res.ok) {
