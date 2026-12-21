@@ -55,6 +55,12 @@
   const btnRetryMistakes = document.getElementById("btn-retry-mistakes");
   const btnBackHome = document.getElementById("btn-back-home");
 
+  const validQuestionIds = new Set(
+    (Array.isArray(window.PHYSICS_QUESTIONS) ? window.PHYSICS_QUESTIONS : [])
+      .map((q) => q && q.id)
+      .filter((id) => Number.isInteger(id) && id > 0)
+  );
+
   let useGoApi = false;
   let activeTab = "section";
   let selectedCount = 10;
@@ -65,18 +71,57 @@
   let score = 0;
   let streak = 0;
   let answered = false;
+  let isChecking = false;
+  let isLoadingQuiz = false;
   let sessionMistakes = [];
 
+  function renderMath(el) {
+    if (!el || typeof window.renderMathInElement !== "function") return;
+    try {
+      window.renderMathInElement(el, {
+        delimiters: [
+          { left: "$$", right: "$$", display: true },
+          { left: "$", right: "$", display: false },
+        ],
+        throwOnError: false,
+        strict: false,
+        trust: false,
+      });
+    } catch {
+      // В случае сбоя рендера остаётся читаемый текст
+    }
+  }
+
+  async function fetchWithTimeout(url, options = {}, timeoutMs = 4000) {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      return await fetch(url, {
+        ...options,
+        signal: controller ? controller.signal : undefined,
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   function initTheme() {
-    const saved = localStorage.getItem(THEME_KEY) || "light";
+    let saved = "light";
+    try {
+      const raw = localStorage.getItem(THEME_KEY);
+      if (raw === "dark" || raw === "light") saved = raw;
+    } catch {
+      // ignore
+    }
     applyTheme(saved);
   }
 
   function applyTheme(theme) {
-    document.documentElement.setAttribute("data-theme", theme);
-    themeToggle.textContent = theme === "dark" ? "☀️" : "🌙";
+    const safeTheme = theme === "dark" ? "dark" : "light";
+    document.documentElement.setAttribute("data-theme", safeTheme);
+    themeToggle.textContent = safeTheme === "dark" ? "☀️" : "🌙";
     try {
-      localStorage.setItem(THEME_KEY, theme);
+      localStorage.setItem(THEME_KEY, safeTheme);
     } catch {
       // ignore
     }
@@ -91,7 +136,14 @@
     try {
       const raw = localStorage.getItem(MISTAKES_KEY);
       const parsed = raw ? JSON.parse(raw) : [];
-      return Array.isArray(parsed) ? parsed : [];
+      if (!Array.isArray(parsed)) return [];
+      const cleaned = parsed.filter(
+        (id) => Number.isInteger(id) && (validQuestionIds.size === 0 || validQuestionIds.has(id))
+      );
+      if (cleaned.length !== parsed.length) {
+        saveStoredMistakes(cleaned);
+      }
+      return cleaned;
     } catch {
       return [];
     }
@@ -99,7 +151,10 @@
 
   function saveStoredMistakes(ids) {
     try {
-      localStorage.setItem(MISTAKES_KEY, JSON.stringify(ids));
+      const unique = Array.from(
+        new Set(ids.filter((id) => Number.isInteger(id) && id > 0))
+      );
+      localStorage.setItem(MISTAKES_KEY, JSON.stringify(unique));
     } catch {
       // ignore
     }
@@ -197,10 +252,10 @@
       location.protocol === "file:" || location.hostname.endsWith("github.io");
     if (!isStaticHost) {
       try {
-        const res = await fetch("/api/meta");
+        const res = await fetchWithTimeout("/api/meta");
         if (res.ok) {
           const data = await res.json();
-          if (data && Array.isArray(data.sections)) {
+          if (data && Array.isArray(data.sections) && Array.isArray(data.tickets)) {
             useGoApi = true;
             renderMeta(data);
             return;
@@ -250,48 +305,60 @@
   }
 
   async function fetchAndStart(params) {
-    let questions = [];
-    if (useGoApi) {
-      const qs = new URLSearchParams();
-      if (params.ids && params.ids.length) {
-        qs.set("ids", params.ids.join(","));
-      } else if (params.ticket && params.ticket > 0) {
-        qs.set("ticket", String(params.ticket));
-      } else {
-        qs.set("section", params.section || "all");
-      }
-      qs.set("count", String(params.count || 0));
+    if (isLoadingQuiz) return;
+    isLoadingQuiz = true;
+    btnStart.disabled = true;
 
-      try {
-        const res = await fetch(`/api/quiz?${qs.toString()}`);
-        if (res.ok) {
-          const data = await res.json();
-          questions = data.questions || [];
+    try {
+      let questions = [];
+      if (useGoApi) {
+        const qs = new URLSearchParams();
+        if (params.ids && params.ids.length) {
+          qs.set("ids", params.ids.join(","));
+        } else if (params.ticket && params.ticket > 0) {
+          qs.set("ticket", String(params.ticket));
+        } else {
+          qs.set("section", params.section || "all");
         }
-      } catch {
-        useGoApi = false;
+        qs.set("count", String(params.count || 0));
+
+        try {
+          const res = await fetchWithTimeout(`/api/quiz?${qs.toString()}`);
+          if (res.ok) {
+            const data = await res.json();
+            if (data && Array.isArray(data.questions)) {
+              questions = data.questions;
+            }
+          }
+        } catch {
+          useGoApi = false;
+        }
       }
-    }
 
-    if (!questions.length) {
-      questions = getLocalQuiz(params);
-    }
-    if (!questions.length) {
-      return;
-    }
+      if (!questions.length) {
+        questions = getLocalQuiz(params);
+      }
+      if (!questions.length) {
+        return;
+      }
 
-    lastQuery = params;
-    deck = questions;
-    currentIndex = 0;
-    score = 0;
-    streak = 0;
-    sessionMistakes = [];
-    showScreen(screenQuiz);
-    renderQuestion();
+      lastQuery = params;
+      deck = questions;
+      currentIndex = 0;
+      score = 0;
+      streak = 0;
+      sessionMistakes = [];
+      showScreen(screenQuiz);
+      renderQuestion();
+    } finally {
+      isLoadingQuiz = false;
+      btnStart.disabled = false;
+    }
   }
 
   function renderQuestion() {
     answered = false;
+    isChecking = false;
     const q = deck[currentIndex];
     const total = deck.length;
 
@@ -304,6 +371,8 @@
     streakVal.textContent = String(streak);
 
     questionText.textContent = q.question;
+    renderMath(questionText);
+
     optionsList.innerHTML = "";
     feedbackEl.hidden = true;
     feedbackEl.className = "feedback";
@@ -327,6 +396,7 @@
       btn.addEventListener("click", () => selectOption(idx, optText));
       optionsList.appendChild(btn);
     });
+    renderMath(optionsList);
   }
 
   function checkLocalAnswer(id, chosenText) {
@@ -342,8 +412,8 @@
   }
 
   async function selectOption(chosenIdx, chosenText) {
-    if (answered) return;
-    answered = true;
+    if (answered || isChecking) return;
+    isChecking = true;
 
     const q = deck[currentIndex];
     const buttons = Array.from(optionsList.querySelectorAll(".option-btn"));
@@ -351,62 +421,74 @@
       b.disabled = true;
     });
 
-    let result = null;
-    if (useGoApi) {
-      try {
-        const res = await fetch("/api/check", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id: q.id, answer: chosenText }),
-        });
-        if (res.ok) {
-          result = await res.json();
+    try {
+      let result = null;
+      if (useGoApi) {
+        try {
+          const res = await fetchWithTimeout("/api/check", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: q.id, answer: chosenText }),
+          });
+          if (res.ok) {
+            result = await res.json();
+          }
+        } catch {
+          useGoApi = false;
         }
-      } catch {
-        useGoApi = false;
       }
-    }
 
-    if (!result) {
-      result = checkLocalAnswer(q.id, chosenText);
-    }
-    if (!result) return;
+      if (!result) {
+        result = checkLocalAnswer(q.id, chosenText);
+      }
+      if (!result) {
+        buttons.forEach((b) => {
+          b.disabled = false;
+        });
+        return;
+      }
 
-    if (result.correct) {
-      score++;
-      streak++;
-      removeMistakeId(q.id);
-      buttons[chosenIdx].classList.add("correct");
-      feedbackEl.className = "feedback ok";
-      feedbackTitle.textContent = "Верно!";
-    } else {
-      streak = 0;
-      addMistakeId(q.id);
-      sessionMistakes.push({
-        id: q.id,
-        question: q.question,
-        correctAnswer: result.correctAnswer,
-        explanation: result.explanation,
-      });
-      buttons[chosenIdx].classList.add("wrong");
-      const rightBtn = buttons.find(
-        (b, i) => q.options[i] === result.correctAnswer
-      );
-      if (rightBtn) rightBtn.classList.add("correct");
-      feedbackEl.className = "feedback bad";
-      feedbackTitle.textContent = "Неверно";
-    }
+      answered = true;
+      if (result.correct) {
+        score++;
+        streak++;
+        removeMistakeId(q.id);
+        buttons[chosenIdx].classList.add("correct");
+        feedbackEl.className = "feedback ok";
+        feedbackTitle.textContent = "Верно!";
+      } else {
+        streak = 0;
+        addMistakeId(q.id);
+        sessionMistakes.push({
+          id: q.id,
+          question: q.question,
+          correctAnswer: result.correctAnswer,
+          explanation: result.explanation,
+        });
+        buttons[chosenIdx].classList.add("wrong");
+        const rightBtn = buttons.find(
+          (b, i) => q.options[i] === result.correctAnswer
+        );
+        if (rightBtn) rightBtn.classList.add("correct");
+        feedbackEl.className = "feedback bad";
+        feedbackTitle.textContent = "Неверно";
+      }
 
-    scoreMini.textContent = `Верно: ${score}`;
-    streakPill.hidden = streak < 2;
-    streakVal.textContent = String(streak);
-    feedbackBody.textContent = result.explanation;
-    feedbackEl.hidden = false;
-    btnNext.hidden = false;
-    updateMistakesUI();
+      scoreMini.textContent = `Верно: ${score}`;
+      streakPill.hidden = streak < 2;
+      streakVal.textContent = String(streak);
+      feedbackBody.textContent = result.explanation;
+      renderMath(feedbackBody);
+      feedbackEl.hidden = false;
+      btnNext.hidden = false;
+      updateMistakesUI();
+    } finally {
+      isChecking = false;
+    }
   }
 
   function goNext() {
+    if (!answered) return;
     if (currentIndex + 1 < deck.length) {
       currentIndex++;
       renderQuestion();
@@ -417,9 +499,9 @@
 
   function showResults() {
     showScreen(screenResult);
-    const total = deck.length;
+    const total = deck.length || 1;
     const pct = Math.round((score / total) * 100);
-    resultScore.textContent = `${score} из ${total}`;
+    resultScore.textContent = `${score} из ${deck.length}`;
     resultPercent.textContent = `${pct}%`;
 
     resultMistakesList.innerHTML = "";
@@ -444,6 +526,7 @@
         li.append(qDiv, aDiv, eDiv);
         resultMistakesList.appendChild(li);
       });
+      renderMath(resultMistakesList);
     } else {
       resultPerfect.hidden = false;
       resultMistakesWrap.hidden = true;
@@ -506,7 +589,7 @@
 
   document.addEventListener("keydown", (e) => {
     if (screenQuiz.hidden) return;
-    if (!answered && ["1", "2", "3", "4"].includes(e.key)) {
+    if (!answered && !isChecking && ["1", "2", "3", "4"].includes(e.key)) {
       const idx = Number(e.key) - 1;
       const btns = optionsList.querySelectorAll(".option-btn");
       if (btns[idx]) btns[idx].click();

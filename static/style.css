@@ -521,3 +521,11 @@ select {
     font-size: 1.08rem;
   }
 }
+
+.katex {
+  font-size: 1.06em;
+}
+
+.option-btn .katex {
+  font-size: 1.08em;
+}

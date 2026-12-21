@@ -1,17 +1,26 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"math/rand/v2"
+	"net"
 	"net/http"
+	"os"
+	"os/signal"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
+	"time"
 )
 
 //go:embed static
@@ -66,6 +75,7 @@ type App struct {
 	byID       map[int]Question
 	sections   []SectionMeta
 	ticketList []TicketMeta
+	limiter    *ipRateLimiter
 }
 
 var sectionOrder = []struct {
@@ -78,6 +88,59 @@ var sectionOrder = []struct {
 	{"quantum_opt", "4. Квантовая оптика и волны де Бройля (36–42)"},
 	{"qm", "5. Квантовая механика и атом (43–61)"},
 	{"solid_nuc", "6. Твёрдое тело и ядерная физика (62–68)"},
+}
+
+// ipRateLimiter limits burst/sustained request rate per client IP to protect against DoS.
+type ipRateLimiter struct {
+	mu      sync.Mutex
+	buckets map[string]*tokenBucket
+	rate    float64
+	burst   float64
+}
+
+type tokenBucket struct {
+	tokens   float64
+	lastSeen time.Time
+}
+
+func newIPRateLimiter(ratePerSec, burst float64) *ipRateLimiter {
+	return &ipRateLimiter{
+		buckets: make(map[string]*tokenBucket),
+		rate:    ratePerSec,
+		burst:   burst,
+	}
+}
+
+func (l *ipRateLimiter) allow(ip string) bool {
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if len(l.buckets) > 4096 {
+		for k, b := range l.buckets {
+			if now.Sub(b.lastSeen) > 5*time.Minute {
+				delete(l.buckets, k)
+			}
+		}
+	}
+
+	b, ok := l.buckets[ip]
+	if !ok {
+		l.buckets[ip] = &tokenBucket{tokens: l.burst - 1, lastSeen: now}
+		return true
+	}
+
+	elapsed := now.Sub(b.lastSeen).Seconds()
+	b.lastSeen = now
+	b.tokens += elapsed * l.rate
+	if b.tokens > l.burst {
+		b.tokens = l.burst
+	}
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens -= 1
+	return true
 }
 
 func loadApp() (*App, error) {
@@ -118,7 +181,7 @@ func loadApp() (*App, error) {
 	sections := make([]SectionMeta, 0, len(sectionOrder)+1)
 	sections = append(sections, SectionMeta{
 		Key:   "all",
-		Title: fmt.Sprintf("Все разделы (билеты 1–68)"),
+		Title: "Все разделы (билеты 1–68)",
 		Count: len(questions),
 	})
 	for _, s := range sectionOrder {
@@ -142,7 +205,44 @@ func loadApp() (*App, error) {
 		byID:       byID,
 		sections:   sections,
 		ticketList: ticketList,
+		limiter:    newIPRateLimiter(30, 60),
 	}, nil
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+func withSecurity(next http.Handler, limiter *ipRateLimiter) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Printf("panic recovered: %v", rec)
+				http.Error(w, "internal server error", http.StatusInternalServerError)
+			}
+		}()
+
+		w.Header().Set("Content-Security-Policy",
+			"default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Cache-Control", "no-store")
+			if limiter != nil && !limiter.allow(clientIP(r)) {
+				http.Error(w, "too many requests", http.StatusTooManyRequests)
+				return
+			}
+		}
+
+		next.ServeHTTP(w, r)
+	})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -174,12 +274,19 @@ func (a *App) handleQuiz(w http.ResponseWriter, r *http.Request) {
 	ticketStr := q.Get("ticket")
 	idsStr := q.Get("ids")
 	count, _ := strconv.Atoi(q.Get("count"))
+	if count < 0 {
+		count = 0
+	}
 
 	var pool []Question
 	if idsStr != "" {
-		wanted := make(map[int]bool)
-		for _, part := range strings.Split(idsStr, ",") {
-			if id, err := strconv.Atoi(strings.TrimSpace(part)); err == nil {
+		parts := strings.Split(idsStr, ",")
+		if len(parts) > 300 {
+			parts = parts[:300]
+		}
+		wanted := make(map[int]bool, len(parts))
+		for _, part := range parts {
+			if id, err := strconv.Atoi(strings.TrimSpace(part)); err == nil && id > 0 {
 				wanted[id] = true
 			}
 		}
@@ -189,7 +296,11 @@ func (a *App) handleQuiz(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else if ticketStr != "" && ticketStr != "0" {
-		tNum, _ := strconv.Atoi(ticketStr)
+		tNum, err := strconv.Atoi(ticketStr)
+		if err != nil || tNum < 1 || tNum > 68 {
+			http.Error(w, "invalid ticket", http.StatusBadRequest)
+			return
+		}
 		for _, item := range a.questions {
 			if item.TicketNum == tNum {
 				pool = append(pool, item)
@@ -238,8 +349,16 @@ func (a *App) handleCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+
 	var req CheckRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := dec.Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
@@ -278,10 +397,33 @@ func main() {
 	mux.HandleFunc("/api/check", app.handleCheck)
 	mux.Handle("/", http.FileServer(http.FS(staticFS)))
 
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           withSecurity(mux, app.limiter),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+
 	url := "http://localhost" + *addr
 	if !strings.HasPrefix(*addr, ":") {
 		url = "http://" + *addr
 	}
 	fmt.Printf("Викторина по физике (%d вопросов, 68 тем) запущена: %s\n", len(app.questions), url)
-	log.Fatal(http.ListenAndServe(*addr, mux))
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
 }
