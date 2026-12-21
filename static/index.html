@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Физика · Подготовка к экзамену</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="bg-glow"></div>
+  <main class="container">
+    <header class="topbar">
+      <button type="button" class="brand" id="home-link">
+        <span class="brand-icon">⚛</span>
+        <span>Физика · Экзамен</span>
+      </button>
+      <div class="topbar-right">
+        <div class="stats-pill" id="mistakes-badge" hidden>
+          Ошибок: <strong id="mistakes-count">0</strong>
+        </div>
+        <button type="button" class="theme-btn" id="theme-toggle" title="Переключить тему">🌙</button>
+      </div>
+    </header>
+
+    <!-- Стартовый экран -->
+    <section id="screen-start" class="card">
+      <div class="hero">
+        <div class="hero-tag" id="total-badge">Загрузка вопросов...</div>
+        <h1>Тренажёр по теории и формулам</h1>
+        <p class="subtitle">Быстрые викторины по конспекту (билеты 1–68): формулы, определения, законы и физический смысл.</p>
+      </div>
+
+      <div class="tabs" id="mode-tabs">
+        <button type="button" class="tab active" data-tab="section">По разделам</button>
+        <button type="button" class="tab" data-tab="ticket">По билету (1–68)</button>
+      </div>
+
+      <div id="panel-section" class="form-group">
+        <label for="section-select">Выберите раздел</label>
+        <select id="section-select"></select>
+      </div>
+
+      <div id="panel-ticket" class="form-group" hidden>
+        <label for="ticket-select">Выберите билет</label>
+        <select id="ticket-select"></select>
+      </div>
+
+      <div class="form-group" id="count-group">
+        <label>Сколько вопросов в серии</label>
+        <div class="count-pills" id="count-pills">
+          <button type="button" class="pill active" data-count="10">10</button>
+          <button type="button" class="pill" data-count="20">20</button>
+          <button type="button" class="pill" data-count="30">30</button>
+          <button type="button" class="pill" data-count="0">Все</button>
+        </div>
+      </div>
+
+      <div class="actions">
+        <button type="button" class="btn primary" id="btn-start">Начать викторину</button>
+        <button type="button" class="btn secondary" id="btn-mistakes" hidden>Отработать ошибки</button>
+      </div>
+      <p class="hint">Горячие клавиши: 1–4 для выбора ответа, Enter или Пробел — дальше.</p>
+    </section>
+
+    <!-- Экран викторины -->
+    <section id="screen-quiz" class="card" hidden>
+      <div class="quiz-meta">
+        <span class="badge" id="quiz-ticket">Билет 1</span>
+        <div class="meta-right">
+          <span class="streak-pill" id="streak-pill" hidden>🔥 <span id="streak-val">0</span></span>
+          <span class="score-mini" id="score-mini">0 / 0</span>
+          <span class="progress-text" id="quiz-progress">1 / 10</span>
+        </div>
+      </div>
+      <div class="progress-bar">
+        <div class="progress-fill" id="progress-fill"></div>
+      </div>
+
+      <h2 class="question-text" id="question-text"></h2>
+      <div class="options" id="options-list"></div>
+
+      <div class="feedback" id="feedback" hidden>
+        <div class="feedback-title" id="feedback-title"></div>
+        <div class="feedback-body" id="feedback-body"></div>
+      </div>
+
+      <div class="quiz-footer">
+        <button type="button" class="btn ghost" id="btn-quit">В меню</button>
+        <button type="button" class="btn primary" id="btn-next" hidden>Дальше →</button>
+      </div>
+    </section>
+
+    <!-- Экран результатов -->
+    <section id="screen-result" class="card" hidden>
+      <div class="result-header">
+        <h1>Результат</h1>
+        <div class="score-ring" id="result-percent">0%</div>
+      </div>
+      <div class="score-summary">
+        Правильных ответов: <strong id="result-score">0 из 10</strong>
+      </div>
+
+      <div id="result-perfect" class="perfect-box" hidden>
+        Отлично! Все ответы верные — тема усвоена уверенно.
+      </div>
+
+      <div id="result-mistakes-wrap" hidden>
+        <h3>Что повторить:</h3>
+        <ul class="mistakes-list" id="result-mistakes-list"></ul>
+      </div>
+
+      <div class="actions">
+        <button type="button" class="btn primary" id="btn-retry">Пройти ещё раз</button>
+        <button type="button" class="btn secondary" id="btn-retry-mistakes" hidden>Повторить ошибки</button>
+        <button type="button" class="btn ghost" id="btn-back-home">В меню</button>
+      </div>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
